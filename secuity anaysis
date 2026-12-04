@@ -1,0 +1,212 @@
+
+import re
+import sqlglot
+from sqlglot import exp
+
+# 1. Allowed database tables
+ALLOWED_TABLES = {
+    "CUSTOMERS",
+    "ORDERS"
+}
+
+# 2. Allowed database columns
+ALLOWED_COLUMNS = {
+    "CUSTOMER_ID",
+    "CUSTOMER_NAME",
+    "ORDER_ID",
+    "ORDER_DATE",
+    "STATUS",
+    "PAYMENT_METHOD",
+    "CITY",
+    "STATE",
+    "AMOUNT",
+    "CREATED_AT"
+}
+
+# 3. Allowed SQL functions
+ALLOWED_FUNCTIONS = {
+    "SUM",
+    "COUNT",
+    "AVG",
+    "MAX",
+    "MIN",
+    "ROUND",
+    "ROW_NUMBER",
+    "RANK",
+    "DENSE_RANK",
+    "PERCENT_RANK",
+    "CUME_DIST",
+    "NTILE",
+    "LAG",
+    "LEAD",
+    "FIRST_VALUE",
+    "LAST_VALUE",
+    "NTH_VALUE",
+    "MEDIAN",
+    "STDDEV",
+    "VARIANCE",
+    "COUNT_IF",
+    "COALESCE",
+    "NULLIF",
+    "NVL",
+    "IFF",
+    "ABS",
+    "CEIL",
+    "FLOOR",
+    "LOWER",
+    "UPPER",
+    "TRIM",
+    "DATE_TRUNC",
+    "DATEDIFF",
+    "DATEADD",
+    "TO_DATE",
+    "TO_TIMESTAMP",
+    "LISTAGG"
+}
+
+# 4. Maximum returned rows
+MAX_ROWS = 100
+
+
+# 5. SQL validation function
+def validate_sql(answer):
+
+    # Check empty response
+    if not answer or not answer.strip():
+        raise ValueError("SQL query is empty")
+
+    # Remove Markdown formatting
+    sql = re.sub(
+        r"^```(?:sql)?\s*|\s*```$",
+        "",
+        answer.strip(),
+        flags=re.IGNORECASE
+    ).strip()
+
+    if not sql:
+        raise ValueError("SQL query is empty")
+
+    # Parse SQL using Snowflake dialect
+    try:
+        parsed_queries = [
+            query for query in sqlglot.parse(
+                sql,
+                read="snowflake"
+            )
+            if query is not None
+        ]
+
+    except sqlglot.errors.ParseError as e:
+        raise ValueError(f"Invalid SQL syntax: {e}") from e
+
+    # Prevent multiple SQL statements
+    if len(parsed_queries) != 1:
+        raise ValueError("Only one SQL statement is allowed")
+
+    parsed_query = parsed_queries[0]
+
+    # Allow SELECT and UNION queries
+    if not isinstance(parsed_query, (exp.Select, exp.Union)):
+        raise ValueError("Only SELECT and UNION queries are allowed")
+
+    # Identify CTE names
+    cte_names = {
+        cte.alias_or_name.upper()
+        for cte in parsed_query.find_all(exp.CTE)
+    }
+
+    # Check allowed tables
+    tables = list(parsed_query.find_all(exp.Table))
+
+    if not tables:
+        raise ValueError("No database table found")
+
+    for table in tables:
+
+        table_name = table.name.upper()
+
+        # Skip CTE references
+        if table_name in cte_names:
+            continue
+
+        if table_name not in ALLOWED_TABLES:
+            raise ValueError(f"Table not allowed: {table_name}")
+
+        if table.db and table.db.upper() != "SALES":
+            raise ValueError("Unauthorized schema")
+
+        if table.catalog and table.catalog.upper() != "AI_DATA_ANALYST_DB":
+            raise ValueError("Unauthorized database")
+
+    # Identify column aliases
+    column_aliases = {
+        alias.alias.upper()
+        for alias in parsed_query.find_all(exp.Alias)
+        if alias.alias
+    }
+
+    # Reject SELECT * projections
+    for select in parsed_query.find_all(exp.Select):
+
+        for projection in select.expressions:
+
+            if isinstance(projection, exp.Star):
+                raise ValueError("SELECT * is not allowed")
+
+            if (
+                isinstance(projection, exp.Column)
+                and isinstance(projection.this, exp.Star)
+            ):
+                raise ValueError("SELECT table.* is not allowed")
+
+    # Check allowed columns
+    for column in parsed_query.find_all(exp.Column):
+
+        column_name = column.name.upper()
+
+        if column_name == "*":
+            continue
+
+        if column_name in column_aliases:
+            continue
+
+        if column_name not in ALLOWED_COLUMNS:
+            raise ValueError(f"Column not allowed: {column_name}")
+
+    # Check allowed SQL functions
+    for function in parsed_query.find_all(exp.Func):
+
+        if isinstance(function, exp.Anonymous):
+            function_name = function.name.upper()
+        else:
+            function_name = function.sql_name().upper()
+
+        if function_name not in ALLOWED_FUNCTIONS:
+            raise ValueError(
+                f"Function not allowed: {function_name}"
+            )
+
+    # Add or enforce maximum result limit
+    limit_clause = parsed_query.args.get("limit")
+
+    if limit_clause is None:
+
+        parsed_query = parsed_query.limit(MAX_ROWS)
+
+    else:
+
+        limit_expression = limit_clause.args.get("expression")
+
+        if not isinstance(limit_expression, exp.Literal):
+            raise ValueError("Only numeric LIMIT values are allowed")
+
+        limit_value = str(limit_expression.this)
+
+        if not limit_value.isdigit():
+            raise ValueError("LIMIT must be a non-negative integer")
+
+        if int(limit_value) > MAX_ROWS:
+            parsed_query = parsed_query.limit(MAX_ROWS)
+
+    # Return validated Snowflake SQL
+    return parsed_query.sql(dialect="snowflake")
